@@ -1,0 +1,117 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Plugin Check</title>
+<style>
+:root{--bg:#fff;--fg:#1a1a1a;--mut:#666;--line:#e3e3e3;--card:#fafafa;--ok:#1a7f37;--warn:#9a6700;--fail:#cf222e}
+@media (prefers-color-scheme:dark){:root{--bg:#111;--fg:#eee;--mut:#999;--line:#2a2a2a;--card:#181818;--ok:#3fb950;--warn:#d29922;--fail:#f85149}}
+*{box-sizing:border-box}
+body{margin:0;padding:24px 16px;background:var(--bg);color:var(--fg);font:15px/1.5 system-ui,sans-serif}
+main{max-width:760px;margin:0 auto}
+h1{font-size:22px;margin:0 0 4px}
+h2{font-size:15px;margin:0 0 8px;font-family:ui-monospace,monospace}
+h2.big{font-family:inherit;font-size:17px}
+form{display:flex;gap:8px;margin:16px 0}
+input{flex:1;min-width:0;padding:10px;border:1px solid var(--line);border-radius:6px;background:var(--card);color:var(--fg);font:inherit}
+button{padding:10px 16px;border:0;border-radius:6px;background:var(--fg);color:var(--bg);font:inherit;cursor:pointer}
+.mut,.na{color:var(--mut)}.err,.fail{color:var(--fail)}.warn{color:var(--warn)}.ok,.pass{color:var(--ok)}
+.card{border:1px solid var(--line);background:var(--card);border-radius:8px;padding:12px 14px;margin:12px 0}
+.row{margin:6px 0}
+code{font-family:ui-monospace,monospace;font-size:13px}
+progress{width:100%;height:8px;accent-color:var(--ok)}
+details{margin:4px 0}summary{cursor:pointer}
+ul{margin:6px 0 8px;padding-left:20px;list-style:none;font-size:13px;font-family:ui-monospace,monospace;word-break:break-word}
+</style>
+</head>
+<body>
+<main>
+  <h1>Plugin Check</h1>
+  <p class="mut">Paste a GitHub repo link. Find out: can I upload this folder (or a zip of it) straight into Claude, ChatGPT / Codex, Gemini CLI or Antigravity?</p>
+  <form>
+    <input id="url" placeholder="https://github.com/owner/repo" autocomplete="off" required>
+    <button>Check</button>
+  </form>
+  <div id="out"></div>
+</main>
+<script src="check.js"></script>
+<script>
+const $ = s => document.querySelector(s);
+const el = (t, c, x) => { const e = document.createElement(t); if (c) e.className = c; if (x != null) e.textContent = x; return e; };
+// shortcut: branch names containing "/" are read as branch + subdir wrongly; paste the repo root URL then
+const URL_RE = /^https?:\/\/github\.com\/([^/]+)\/([^/#?]+?)(?:\.git)?(?:\/tree\/([^/]+)(?:\/(.+?))?)?\/?$/;
+
+$('form').onsubmit = async e => {
+  e.preventDefault();
+  $('#out').replaceChildren(el('p', 'mut', 'Checking…'));
+  try { $('#out').replaceChildren(...render(await run($('#url').value.trim()))); }
+  catch (err) { $('#out').replaceChildren(el('p', 'err', err.message)); }
+};
+
+async function run(url) {
+  const m = URL_RE.exec(url);
+  if (!m) throw new Error('Not a GitHub repo URL. Use https://github.com/owner/repo[/tree/branch/subdir]');
+  const [, owner, repo, branch, sub = ''] = m, ref = branch || 'HEAD', prefix = sub ? sub + '/' : '';
+  // shortcut: unauthenticated API, 60 requests/hour per IP, one call per check; add a token proxy if it bites
+  const res = await fetch(`https://api.github.com/repos/${owner}/${repo}/git/trees/${ref}?recursive=1`);
+  if (res.status === 403 || res.status === 429) throw new Error('GitHub API rate limit hit (60 checks/hour per IP). Try later.');
+  if (!res.ok) throw new Error(`Repo or branch not found, or repo is private (HTTP ${res.status}).`);
+  const tree = await res.json();
+  const paths = tree.tree.filter(t => t.type === 'blob' && t.path.startsWith(prefix)).map(t => t.path.slice(prefix.length));
+  const read = p => fetch(`https://raw.githubusercontent.com/${owner}/${repo}/${ref}/${encodeURI(prefix + p)}`).then(r => r.ok ? r.text() : null);
+  const bar = el('progress'), label = el('p', 'mut', 'Downloading skills…');
+  $('#out').replaceChildren(label, bar);
+  const rep = await PluginCheck.check(paths, read, sub ? sub.split('/').pop() : repo, (done, total) => {
+    bar.max = total || 1; bar.value = done;
+    label.textContent = `Downloading skills… ${done}/${total}`;
+  });
+  rep.truncated = tree.truncated;
+  return rep;
+}
+
+const folder = r => r || 'the whole repo';
+const VERDICT = { pass: 'Yes, upload directly', fail: 'Not yet, needs fixes', na: 'Not made for this agent' };
+
+function summary(rep) {
+  const card = el('section', 'card');
+  card.append(el('h2', 'big', 'Can I upload it directly?'));
+  for (const { name } of rep.plugins[0].targets) {
+    const hits = rep.plugins.map(p => ({ root: p.root, t: p.targets.find(t => t.name === name) }));
+    const pass = hits.filter(h => h.t.status === 'pass'), fail = hits.filter(h => h.t.status === 'fail');
+    const row = el('div', 'row');
+    if (pass.length) row.append(el('b', 'pass', '✓ Yes '), `${name}: upload `, el('code', '', pass.map(h => folder(h.root)).join(', ')));
+    else if (fail.length) row.append(el('b', 'fail', '✗ Not yet '), `${name}: packaged for it, but has problems (details below)`);
+    else row.append(el('b', 'na', '– No '), `${name}: this repo isn't packaged for it`);
+    card.append(row);
+  }
+  card.append(el('p', 'mut', 'Upload the folder named, or zip that folder if the agent asks for an archive.'));
+  return card;
+}
+
+function render(rep) {
+  const nodes = [];
+  if (rep.truncated) nodes.push(el('p', 'warn', 'Repo too large: GitHub truncated the file list, results may miss files.'));
+  nodes.push(summary(rep));
+  if (rep.marketplace) nodes.push(el('p', 'mut', 'This repo is also a Claude marketplace (.claude-plugin/marketplace.json): it can be added as a source that lists plugins.'));
+  nodes.push(el('p', 'mut', 'Details per folder:'));
+  const mark = { ok: '✓ ', warn: '! ', fail: '✗ ', na: '– ' };
+  for (const p of rep.plugins) {
+    const card = el('section', 'card');
+    card.append(el('h2', '', p.root || '(repo root)'));
+    for (const t of p.targets) {
+      const d = el('details'), s = el('summary');
+      d.open = t.status === 'fail' || t.items.some(i => i.l === 'warn');
+      s.append(el('b', t.status, VERDICT[t.status]), ' · ' + t.name);
+      const ul = el('ul');
+      for (const i of t.items) ul.append(el('li', i.l, mark[i.l] + i.m));
+      d.append(s, ul);
+      card.append(d);
+    }
+    nodes.push(card);
+  }
+  return nodes;
+}
+</script>
+</body>
+</html>
